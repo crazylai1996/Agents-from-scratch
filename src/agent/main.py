@@ -2,8 +2,12 @@ import os
 from openai import OpenAI
 from dotenv import load_dotenv
 import json
+from pathlib import Path
 
 load_dotenv(override=True)
+
+WORKDIR = Path.cwd()
+print(f"工作目录: {WORKDIR}")
 
 SYSTEM = (
     "你是一个代码助手，帮助用户解决代码相关问题。"
@@ -15,11 +19,48 @@ client = OpenAI(
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
 )
 
+def safe_path(path: str) -> str:
+    """
+    检查路径是否安全，防止访问敏感目录。
+    """
+    # 允许的根目录
+    allowed_root = os.path.abspath(WORKDIR)
+    abs_path = os.path.abspath(path)
+    if not abs_path.startswith(allowed_root):
+        raise ValueError(f"不允许访问的路径: {path}")
+    return abs_path
+
+def run_read(path: str) -> str:
+    """
+    读取文件内容并返回。
+    """
+    try:
+        path = safe_path(path)
+        if not os.path.isfile(path):
+            return f"文件 {path} 不存在。"
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+            return content
+    except Exception as e:
+        return f"读取文件 {path} 时出错: {str(e)}"
+
+def run_write(path: str, content: str) -> str:
+    """
+    将内容写入文件。
+    """
+    try:
+        path = safe_path(path)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+            return f"已将内容写入文件 {path}。"
+    except Exception as e:
+        return f"写入文件 {path} 时出错: {str(e)}"
+
 def run_bash(command: str) -> str:
     """
     执行 shell 命令并返回输出结果。
     """
-    dangerous_commands = ["rm", "shutdown", "reboot", "init", "mkfs", "dd", "kill", "killall"]
+    dangerous_commands = ["rm -rf /", "shutdown", "reboot", "init", "mkfs", "dd", "kill", "killall"]
     if any(cmd in command for cmd in dangerous_commands):
         return "未被允许执行的命令。"
     import subprocess
@@ -49,11 +90,51 @@ TOOLS = [
                 "required": ["command"],
             },
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "读取文件内容",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "要读取的文件路径",
+                    },
+                },
+                "required": ["path"],
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": "写入文件内容",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "要写入的文件路径",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "要写入的内容",
+                    }
+                },
+                "required": ["path", "content"],
+            }
+        }
     }
 ]
 
 TOOL_FUNCS = {
-    "bash": run_bash
+    "bash": run_bash,
+    "read": run_read,
+    "write": run_write
 }
 
 def agent_loop(messages: list):
@@ -78,7 +159,8 @@ def agent_loop(messages: list):
             if tool_func:
                 args = json.loads(call.function.arguments)
                 result = tool_func(**args)
-                tool_results.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                # 只保留最后 1000 个字符的结果，避免消息过长
+                tool_results.append({"role": "tool", "tool_call_id": call.id, "content": result[-1000:]})
         messages.extend(tool_results)
 
 if __name__ == "__main__":
@@ -86,6 +168,8 @@ if __name__ == "__main__":
     messages = [{"role": "system", "content": SYSTEM}]
     while True:
         user_input = input("用户: ")
+        if user_input.lower() in ["exit", "quit"]:
+            break
         messages.append({"role": "user", "content": user_input})
         agent_loop(messages)
         print("助手: ", messages[-1]["content"])
