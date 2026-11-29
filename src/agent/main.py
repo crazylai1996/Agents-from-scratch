@@ -3,6 +3,7 @@ from openai import OpenAI
 from dotenv import load_dotenv
 import json
 from pathlib import Path
+from enum import Enum
 
 load_dotenv(override=True)
 
@@ -19,7 +20,7 @@ client = OpenAI(
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
 )
 
-def safe_path(path: str) -> str:
+def safe_path(path: str) -> bool:
     """
     检查路径是否安全，防止访问敏感目录。
     """
@@ -27,15 +28,14 @@ def safe_path(path: str) -> str:
     allowed_root = os.path.abspath(WORKDIR)
     abs_path = os.path.abspath(path)
     if not abs_path.startswith(allowed_root):
-        raise ValueError(f"不允许访问的路径: {path}")
-    return abs_path
+        return False
+    return True
 
 def run_read(path: str) -> str:
     """
     读取文件内容并返回。
     """
     try:
-        path = safe_path(path)
         if not os.path.isfile(path):
             return f"文件 {path} 不存在。"
         with open(path, "r", encoding="utf-8") as f:
@@ -49,20 +49,61 @@ def run_write(path: str, content: str) -> str:
     将内容写入文件。
     """
     try:
-        path = safe_path(path)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
             return f"已将内容写入文件 {path}。"
     except Exception as e:
         return f"写入文件 {path} 时出错: {str(e)}"
 
+# 明确禁止执行的危险命令列表
+DENY_LIST = ["rm -rf /", "shutdown", "reboot", "init", "mkfs", "dd", "kill", "killall"]
+def check_command_in_deny_list(command: str) -> bool:
+    """
+    检查命令是否在禁止列表中。
+    """
+    if any(cmd in command for cmd in DENY_LIST):
+        return True
+    return False
+
+# 权限规则列表，定义哪些命令或操作是允许的
+class CheckResult(Enum):
+    ALLOW = "allow"
+    CONFIRM = "confirm"
+    DENY = "deny"
+PERMISSION_RULES = [
+    {
+        "tools": ["read", "write"],
+        "check": lambda path: CheckResult.CONFIRM if not safe_path(path) else CheckResult.ALLOW
+    },
+    {
+        "tools": ["bash"],
+        "check": lambda command: CheckResult.DENY if check_command_in_deny_list(command) else CheckResult.CONFIRM
+    }
+]
+def check_permission(tool_name: str, **kwargs):
+    """
+    检查工具调用的权限，根据规则返回 ALLOW、CONFIRM 或 DENY。
+    """
+    check_result = CheckResult.CONFIRM
+    for rule in PERMISSION_RULES:
+        if tool_name in rule["tools"]:
+            check_result = rule["check"](**kwargs)
+    if check_result == CheckResult.DENY:
+        return False, f"权限不足，无法执行 {tool_name} 工具。"
+    if check_result == CheckResult.CONFIRM:
+        # 这里可以实现用户确认逻辑，例如通过输入提示用户确认
+        user_input = input(f"你正在尝试执行 {tool_name} 工具，参数为 {kwargs}。是否继续？(y/n): ")
+        if user_input.lower() == "y":
+            return True, None
+        else:
+            return False, "用户取消了操作。"
+    return True, None
+
+
 def run_bash(command: str) -> str:
     """
     执行 shell 命令并返回输出结果。
     """
-    dangerous_commands = ["rm -rf /", "shutdown", "reboot", "init", "mkfs", "dd", "kill", "killall"]
-    if any(cmd in command for cmd in dangerous_commands):
-        return "未被允许执行的命令。"
     import subprocess
     try:
         r = subprocess.run(command, shell=True, cwd=os.getcwd(),
@@ -72,7 +113,7 @@ def run_bash(command: str) -> str:
     except subprocess.CalledProcessError as e:
         return e.stderr.decode("utf-8")
 
-
+# 工具集
 TOOLS = [
     {
         "type": "function",
@@ -137,6 +178,7 @@ TOOL_FUNCS = {
     "write": run_write
 }
 
+# 代理循环
 def agent_loop(messages: list):
     """
     代理循环，处理用户输入并调用工具。
@@ -158,6 +200,11 @@ def agent_loop(messages: list):
             print(f"tool call: {call.function.name}, args: {call.function.arguments}")
             if tool_func:
                 args = json.loads(call.function.arguments)
+                # 检查权限
+                is_allowed, message = check_permission(call.function.name, **args)
+                if not is_allowed:
+                    tool_results.append({"role": "tool", "tool_call_id": call.id, "content": message})
+                    continue
                 result = tool_func(**args)
                 # 只保留最后 1000 个字符的结果，避免消息过长
                 tool_results.append({"role": "tool", "tool_call_id": call.id, "content": result[-1000:]})
