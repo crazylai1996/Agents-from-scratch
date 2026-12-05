@@ -237,7 +237,7 @@ def run_bash(command: str) -> str:
         out = (r.stdout + r.stderr).strip()
         return out
     except subprocess.CalledProcessError as e:
-        return e.stderr.decode("utf-8")
+        return e.stderr
 
 # 工具集
 TOOLS = [
@@ -346,16 +346,21 @@ TOOLS = [
     }
 ]
 
-TOOL_FUNCS = {
-    "bash": run_bash,
-    "read": run_read,
-    "write": run_write,
-    "todo_write": run_todo_write,
-    "load_skill": load_skill
-}
 
 # 创建一个子代理工具集，排除 'task' 工具，避免递归调用
 SUB_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] != 'task']
+
+def parse_tool_arguments(raw_arguments: str) -> tuple[dict | None, str | None]:
+    """
+    安全解析模型生成的工具参数。
+    """
+    try:
+        args = json.loads(raw_arguments)
+    except (json.JSONDecodeError, TypeError) as e:
+        return None, f"工具参数不是有效的 JSON：{str(e)}"
+    if not isinstance(args, dict):
+        return None, "工具参数应为 JSON 对象。"
+    return args, None
 
 def extract_text_from_response(message_content: str) -> str:
     """
@@ -369,6 +374,7 @@ def spawn_sub_agent(description: str) -> str:
     """
     创建一个子代理，处理特定任务。
     """
+    print(f"创建子代理处理任务: {description}")
     sub_messages = [{"role": "system", "content": "你是一个子代理，专门给定的任务，并返回最终结论。"}]
     sub_messages.append({"role": "user", "content": description})
     for _ in range(5):  # 最多尝试 5 次
@@ -384,18 +390,12 @@ def spawn_sub_agent(description: str) -> str:
             break
         tool_results = []
         for call in response.tool_calls:
-            tool_func = TOOL_FUNCS.get(call.function.name)
             print(f"sub-agent tool call: {call.function.name}, args: {call.function.arguments}")
-            if tool_func:
-                args = json.loads(call.function.arguments)
-                # 检查权限
-                is_allowed, message = check_permission(call.function.name, **args)
-                if not is_allowed:
-                    tool_results.append({"role": "tool", "tool_call_id": call.id, "content": message})
-                    continue
-                result = tool_func(**args)
-                # 只保留最后 1000 个字符的结果，避免消息过长
-                tool_results.append({"role": "tool", "tool_call_id": call.id, "content": result[-1000:]})
+            tool_results.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": execute_tool_call(call)
+            })
         sub_messages.extend(tool_results)
     result_text = extract_text_from_response(response.content)
     if result_text:
@@ -405,7 +405,7 @@ def spawn_sub_agent(description: str) -> str:
 TOOLS.append({
     "type": "function",
     "function": {
-        "name": "spawn_sub_agent",
+        "name": "subtask",
         "description": "创建一个子代理，处理特定任务，并返回最终结论。",
         "parameters": {
             "type": "object",
@@ -420,12 +420,53 @@ TOOLS.append({
     }
 })
 
+TOOL_FUNCS = {
+    "bash": run_bash,
+    "read": run_read,
+    "write": run_write,
+    "todo_write": run_todo_write,
+    "subtask": spawn_sub_agent,
+    "load_skill": load_skill
+}
+
+def execute_tool_call(call) -> str:
+    """
+    校验并执行一个工具调用，所有参数或执行错误都会返回给模型。
+    """
+    tool_name = call.function.name
+    args, parse_error = parse_tool_arguments(call.function.arguments)
+    if parse_error:
+        return parse_error
+
+    tool_func = TOOL_FUNCS.get(tool_name)
+    if tool_func is None:
+        return f"未知工具：{tool_name}"
+
+    try:
+        is_allowed, message = check_permission(tool_name, **args)
+    except Exception as e:
+        return f"校验工具参数时出错：{str(e)}"
+    if not is_allowed:
+        return message
+
+    try:
+        result = tool_func(**args)
+        return str(result)[-1000:]
+    except Exception as e:
+        return f"执行工具 {tool_name} 时出错：{str(e)}"
+
 # 代理循环
+rounds_since_todo = 0
 def agent_loop(messages: list):
     """
     代理循环，处理用户输入并调用工具。
     """
+    global rounds_since_todo
     while True:
+        if rounds_since_todo >= 3 and messages:
+            # 超过两轮没有更新待办事项，提醒更新待办
+            messages.append({"role": "user", "content": "请注意，已经超过两轮没有更新待办事项，请确保任务进度。"})
+            rounds_since_todo = 0
         completion = client.chat.completions.create(
             model=os.getenv("MODEL_NAME"),
             messages=messages,
@@ -436,20 +477,15 @@ def agent_loop(messages: list):
 
         if not response.tool_calls:
             return
+        rounds_since_todo += 1
         tool_results = []
         for call in response.tool_calls:
-            tool_func = TOOL_FUNCS.get(call.function.name)
             print(f"tool call: {call.function.name}, args: {call.function.arguments}")
-            if tool_func:
-                args = json.loads(call.function.arguments)
-                # 检查权限
-                is_allowed, message = check_permission(call.function.name, **args)
-                if not is_allowed:
-                    tool_results.append({"role": "tool", "tool_call_id": call.id, "content": message})
-                    continue
-                result = tool_func(**args)
-                # 只保留最后 1000 个字符的结果，避免消息过长
-                tool_results.append({"role": "tool", "tool_call_id": call.id, "content": result[-1000:]})
+            tool_results.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": execute_tool_call(call)
+            })
         messages.extend(tool_results)
 
 if __name__ == "__main__":
@@ -461,4 +497,4 @@ if __name__ == "__main__":
             break
         messages.append({"role": "user", "content": user_input})
         agent_loop(messages)
-        print("助手: ", messages[-1]["content"])
+        print("最终回复: ", messages[-1]["content"])
