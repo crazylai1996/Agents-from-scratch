@@ -66,6 +66,7 @@ def build_system() -> str:
     """
     构建系统消息，包含技能列表。
     """
+    # 只包含名称和描述
     skills_info = list_skills()
     system_message = (
         "你是一个代码助手，帮助用户解决代码相关问题。"
@@ -149,10 +150,12 @@ def _normalize_todos(todos):
             return None, f"待办事项第 {i+1} 项的 'status' 字段值不正确，应为 'pending', 'in_progress' 或 'completed'。"
     return todos, None
 
+rounds_since_todo = 0
 def run_todo_write(todos: list) -> str:
     """
     更新待办事项列表
     """
+    global rounds_since_todo
     global CURRENT_TODOS
     todos, error = _normalize_todos(todos)
     if error:
@@ -162,6 +165,7 @@ def run_todo_write(todos: list) -> str:
     for i, todo in enumerate(todos):
         lines.append(f"{i+1}. {todo['content']} [{todo['status']}]")
     print("\n".join(lines))
+    rounds_since_todo = 0  # 重置计数器
     return f"updated {len(todos)} todos."
 
 def load_skill(skill_name: str) -> str:
@@ -348,7 +352,7 @@ TOOLS = [
 
 
 # 创建一个子代理工具集，排除 'task' 工具，避免递归调用
-SUB_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] != 'task']
+SUB_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] not in ['subtask','todo_write']]
 
 def parse_tool_arguments(raw_arguments: str) -> tuple[dict | None, str | None]:
     """
@@ -456,7 +460,7 @@ def execute_tool_call(call) -> str:
         return f"执行工具 {tool_name} 时出错：{str(e)}"
 
 # 代理循环
-rounds_since_todo = 0
+
 def agent_loop(messages: list):
     """
     代理循环，处理用户输入并调用工具。
@@ -465,7 +469,7 @@ def agent_loop(messages: list):
     while True:
         if rounds_since_todo >= 3 and messages:
             # 超过两轮没有更新待办事项，提醒更新待办
-            messages.append({"role": "user", "content": "请注意，已经超过两轮没有更新待办事项，请确保任务进度。"})
+            messages.append({"role": "user", "content": "请注意，已经超过3轮没有更新待办事项，请确保任务进度。"})
             rounds_since_todo = 0
         completion = client.chat.completions.create(
             model=os.getenv("MODEL_NAME"),
