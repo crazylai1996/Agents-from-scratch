@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 import json
 from pathlib import Path
 from enum import Enum
+import ast
 
 load_dotenv(override=True)
 
@@ -13,6 +14,10 @@ print(f"工作目录: {WORKDIR}")
 SYSTEM = (
     "你是一个代码助手，帮助用户解决代码相关问题。"
     "在需要时可以通过调用工具来获取更多信息。"
+    "当任务包含两个或以上可区分的步骤时，必须先调用 todo_write 创建待办事项列表；"
+    "开始处理某项时将状态设为 in_progress，完成时更新为 completed。"
+    "每项待办都必须包含 content 和 status，状态只能是 pending、in_progress 或 completed。"
+    "简单任务不要调用 todo_write。"
 )
 
 client = OpenAI(
@@ -55,6 +60,50 @@ def run_write(path: str, content: str) -> str:
     except Exception as e:
         return f"写入文件 {path} 时出错: {str(e)}"
 
+class TaskStatus(Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+
+def _normalize_todos(todos):
+    """
+    标准化待办事项列表
+    """
+    if isinstance(todos, str):
+        try:
+            todos = json.loads(todos)
+        except json.JSONDecodeError:
+            try:
+                todos = ast.literal_eval(todos)
+            except Exception:
+                return None, "待办事项格式不正确，无法解析。"
+    if not isinstance(todos, list):
+        return None, "待办事项应为列表格式。"
+    for i,todo in enumerate(todos):
+        if not isinstance(todo, dict):
+            return None, f"待办事项第 {i+1} 项格式不正确，应为字典。"
+        if "content" not in todo or "status" not in todo:
+            return None, f"待办事项第 {i+1} 项缺少 'content' 或 'status' 字段。"
+        if todo["status"] not in [status.value for status in TaskStatus]:
+            return None, f"待办事项第 {i+1} 项的 'status' 字段值不正确，应为 'pending', 'in_progress' 或 'completed'。"
+    return todos, None
+
+def run_todo_write(todos: list) -> str:
+    """
+    更新待办事项列表
+    """
+    global CURRENT_TODOS
+    todos, error = _normalize_todos(todos)
+    if error:
+        return error
+    CURRENT_TODOS = todos
+    lines = ["当前任务：\n"]
+    for i, todo in enumerate(todos):
+        lines.append(f"{i+1}. {todo['content']} [{todo['status']}]")
+    print("\n".join(lines))
+    return f"updated {len(todos)} todos."
+
+
 # 明确禁止执行的危险命令列表
 DENY_LIST = ["rm -rf /", "shutdown", "reboot", "init", "mkfs", "dd", "kill", "killall"]
 def check_command_in_deny_list(command: str) -> bool:
@@ -73,11 +122,15 @@ class CheckResult(Enum):
 PERMISSION_RULES = [
     {
         "tools": ["read", "write"],
-        "check": lambda path: CheckResult.CONFIRM if not safe_path(path) else CheckResult.ALLOW
+        "check": lambda **kwargs: CheckResult.CONFIRM if not safe_path(kwargs['path']) else CheckResult.ALLOW
     },
     {
         "tools": ["bash"],
         "check": lambda command: CheckResult.DENY if check_command_in_deny_list(command) else CheckResult.CONFIRM
+    },
+    {
+        "tools": ["todo_write"],
+        "check": lambda *args, **kwargs: CheckResult.ALLOW
     }
 ]
 def check_permission(tool_name: str, **kwargs):
@@ -99,7 +152,6 @@ def check_permission(tool_name: str, **kwargs):
             return False, "用户取消了操作。"
     return True, None
 
-
 def run_bash(command: str) -> str:
     """
     执行 shell 命令并返回输出结果。
@@ -107,7 +159,7 @@ def run_bash(command: str) -> str:
     import subprocess
     try:
         r = subprocess.run(command, shell=True, cwd=os.getcwd(),
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, check=True, timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out
     except subprocess.CalledProcessError as e:
@@ -169,13 +221,45 @@ TOOLS = [
                 "required": ["path", "content"],
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": "更新待办事项列表",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "待办事项列表，每个事项应包含 'content' 和 'status' 字段",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {
+                                    "type": "string",
+                                    "description": "待办事项内容",
+                                },
+                                "status": {
+                                    "type": "string",   
+                                    "description": "待办事项状态，可选值为 'pending', 'in_progress', 'completed'",
+                                }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }
+        }
     }
 ]
 
 TOOL_FUNCS = {
     "bash": run_bash,
     "read": run_read,
-    "write": run_write
+    "write": run_write,
+    "todo_write": run_todo_write
 }
 
 # 代理循环
