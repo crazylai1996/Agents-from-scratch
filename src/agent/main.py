@@ -262,6 +262,72 @@ TOOL_FUNCS = {
     "todo_write": run_todo_write
 }
 
+# 创建一个子代理工具集，排除 'task' 工具，避免递归调用
+SUB_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] != 'task']
+
+def extract_text_from_response(message_content: str) -> str:
+    """
+    从模型响应中提取纯文本内容，去除工具调用等信息。
+    """
+    if not isinstance(message_content, list):
+        return str(message_content)
+    return "\n".join([getattr(msg, "text", "") for msg in message_content if getattr(msg, "type", None) == "text"])
+
+def spawn_sub_agent(description: str) -> str:
+    """
+    创建一个子代理，处理特定任务。
+    """
+    sub_messages = [{"role": "system", "content": "你是一个子代理，专门给定的任务，并返回最终结论。"}]
+    sub_messages.append({"role": "user", "content": description})
+    for _ in range(5):  # 最多尝试 5 次
+        completion = client.chat.completions.create(
+            model=os.getenv("MODEL_NAME"),
+            messages=sub_messages,
+            tools=SUB_TOOLS
+        )
+        response = completion.choices[0].message
+        sub_messages.append(response.model_dump(exclude_none=True))
+
+        if not response.tool_calls:
+            break
+        tool_results = []
+        for call in response.tool_calls:
+            tool_func = TOOL_FUNCS.get(call.function.name)
+            print(f"sub-agent tool call: {call.function.name}, args: {call.function.arguments}")
+            if tool_func:
+                args = json.loads(call.function.arguments)
+                # 检查权限
+                is_allowed, message = check_permission(call.function.name, **args)
+                if not is_allowed:
+                    tool_results.append({"role": "tool", "tool_call_id": call.id, "content": message})
+                    continue
+                result = tool_func(**args)
+                # 只保留最后 1000 个字符的结果，避免消息过长
+                tool_results.append({"role": "tool", "tool_call_id": call.id, "content": result[-1000:]})
+        sub_messages.extend(tool_results)
+    result_text = extract_text_from_response(response.content)
+    if result_text:
+        return result_text
+    return "子代理未能完成任务。"
+
+TOOLS.append({
+    "type": "function",
+    "function": {
+        "name": "spawn_sub_agent",
+        "description": "创建一个子代理，处理特定任务，并返回最终结论。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "子代理需要处理的任务描述",
+                },
+            },
+            "required": ["description"],
+        }
+    }
+})
+
 # 代理循环
 def agent_loop(messages: list):
     """
