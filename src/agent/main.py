@@ -5,20 +5,81 @@ import json
 from pathlib import Path
 from enum import Enum
 import ast
+import yaml
 
 load_dotenv(override=True)
 
 WORKDIR = Path.cwd()
 print(f"工作目录: {WORKDIR}")
 
-SYSTEM = (
-    "你是一个代码助手，帮助用户解决代码相关问题。"
-    "在需要时可以通过调用工具来获取更多信息。"
-    "当任务包含两个或以上可区分的步骤时，必须先调用 todo_write 创建待办事项列表；"
-    "开始处理某项时将状态设为 in_progress，完成时更新为 completed。"
-    "每项待办都必须包含 content 和 status，状态只能是 pending、in_progress 或 completed。"
-    "简单任务不要调用 todo_write。"
-)
+SKILLS_DIR = WORKDIR / "skills"
+
+def _parse_frontmatter(content: str):
+    """
+    解析文件内容中的 front matter，返回 front matter 字典和正文内容。
+    """
+    if content.startswith("---"):
+        parts = content.split("---", 2)
+        if len(parts) >= 3:
+            front_matter_str = parts[1].strip()
+            try:
+                front_matter = yaml.safe_load(front_matter_str)
+                content = parts[2].strip()
+                return front_matter, content
+            except yaml.YAMLError as e:
+                print(f"解析 front matter 时出错: {e}")
+    return {}, content
+
+SKILL_REGISTRY: dict[str, dict] = {}
+
+def _scan_skills():
+    """
+    扫描 skills 目录下的技能文件，注册技能。
+    """
+    if not SKILLS_DIR.exists():
+        print(f"技能目录 {SKILLS_DIR} 不存在。")
+        return
+    for d in sorted(SKILLS_DIR.iterdir()):
+        if not d.is_dir():
+            continue
+        manifest = d / "SKILL.md"
+        if manifest.exists():
+            manifest_content = manifest.read_text(encoding="utf-8")
+            meta, content = _parse_frontmatter(manifest_content)
+            skill_name = meta.get("name", d.name)
+            description = meta.get("description", content.split("\n")[0].lstrip("#").strip())
+            SKILL_REGISTRY[skill_name] = {
+                "name": skill_name,
+                "description": description,
+                "path": str(d),
+                "content": content,
+            }
+
+_scan_skills()
+
+def list_skills() -> str:
+    if not SKILL_REGISTRY:
+        return "当前没有可用的技能。"
+    return "\n".join([f"- {skill['name']}: {skill['description']}" for skill in SKILL_REGISTRY.values()])
+
+def build_system() -> str:
+    """
+    构建系统消息，包含技能列表。
+    """
+    skills_info = list_skills()
+    system_message = (
+        "你是一个代码助手，帮助用户解决代码相关问题。"
+        "在需要时可以通过调用工具来获取更多信息。"
+        "当任务包含两个或以上可区分的步骤时，必须先调用 todo_write 创建待办事项列表；"
+        "开始处理某项时将状态设为 in_progress，完成时更新为 completed。"
+        "每项待办都必须包含 content 和 status，状态只能是 pending、in_progress 或 completed。"
+        "简单任务不要调用 todo_write。\n\n"
+        f"当前可用技能:\n{skills_info}"
+    )
+    return system_message
+
+SYSTEM = build_system()
+print(f"系统提示词:\n{SYSTEM}")
 
 client = OpenAI(
     api_key=os.getenv("DASHSCOPE_API_KEY"),
@@ -103,6 +164,14 @@ def run_todo_write(todos: list) -> str:
     print("\n".join(lines))
     return f"updated {len(todos)} todos."
 
+def load_skill(skill_name: str) -> str:
+    """
+    加载指定技能的内容。
+    """
+    skill = SKILL_REGISTRY.get(skill_name)
+    if not skill:
+        return f"技能 {skill_name} 不存在。"
+    return skill["content"]
 
 # 明确禁止执行的危险命令列表
 DENY_LIST = ["rm -rf /", "shutdown", "reboot", "init", "mkfs", "dd", "kill", "killall"]
@@ -131,8 +200,13 @@ PERMISSION_RULES = [
     {
         "tools": ["todo_write"],
         "check": lambda *args, **kwargs: CheckResult.ALLOW
+    },
+    {
+        "tools": ["load_skill"],
+        "check": lambda *args, **kwargs: CheckResult.ALLOW
     }
 ]
+
 def check_permission(tool_name: str, **kwargs):
     """
     检查工具调用的权限，根据规则返回 ALLOW、CONFIRM 或 DENY。
@@ -252,6 +326,23 @@ TOOLS = [
                 "required": ["todos"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "加载指定技能的内容",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_name": {
+                        "type": "string",
+                        "description": "要加载的技能名称"
+                    }
+                },
+                "required": ["skill_name"]
+            }
+        }
     }
 ]
 
@@ -259,7 +350,8 @@ TOOL_FUNCS = {
     "bash": run_bash,
     "read": run_read,
     "write": run_write,
-    "todo_write": run_todo_write
+    "todo_write": run_todo_write,
+    "load_skill": load_skill
 }
 
 # 创建一个子代理工具集，排除 'task' 工具，避免递归调用
